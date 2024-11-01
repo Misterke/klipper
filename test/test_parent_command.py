@@ -15,6 +15,7 @@ from klippy.extras import (
     smart_effector,
     trad_rack,
     tuning_tower,
+    z_tilt,
 )
 from klippy.gcode import GCodeDispatch
 from klippy.reactor import Reactor
@@ -308,6 +309,72 @@ def test_probe_tolerance_failure_stows_with_live_command(context):
     assert len(cleanup) == 1
     assert backend.multi == "OFF"
     assert wrapper.multi_probe_count == 0
+
+
+def test_probe_tolerance_discards_outlier(context):
+    printer, gcode, objects = context
+    wrapper = probe.PrinterProbe.__new__(probe.PrinterProbe)
+    wrapper.printer = printer
+    wrapper.multi_probe_count = 0
+    wrapper.speed = 5
+    wrapper.sample_count = 3
+    wrapper.samples_tolerance = 0.1
+    wrapper.samples_retries = 2
+    wrapper.samples_result = "average"
+    wrapper._discard_first_result = lambda *args: None
+    wrapper._retract = lambda *args: None
+    positions = iter(
+        [[0, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 0], [0, 0, 0]]
+    )
+    wrapper._run_probe_with_retries = lambda *args: next(positions)
+    backend = probe.ProbeEndstopWrapper.__new__(probe.ProbeEndstopWrapper)
+    backend.stow_on_each_sample = True
+    wrapper.mcu_probe = backend
+    retry_session = SimpleNamespace(
+        retry_policy=SimpleNamespace(
+            bad_probe_strategy=probe.RetryStrategy.RETRY
+        )
+    )
+    result = []
+
+    gcode.register_command(
+        "PROBE_TEST",
+        lambda gcmd: result.append(wrapper.run_probe(gcmd, retry_session)),
+    )
+    gcode.run_script("PROBE_TEST")
+
+    assert result == [[0.0, 0.0, 0.0]]
+    assert wrapper.multi_probe_count == 0
+
+
+@pytest.mark.parametrize("alternate_probe_direction", [False, True])
+def test_z_tilt_does_not_toggle_probe_order_twice(
+    monkeypatch, alternate_probe_direction
+):
+    tilt = z_tilt.ZTilt.__new__(z_tilt.ZTilt)
+    inverse_calls = []
+    tilt.probe_helper = SimpleNamespace(
+        alternate_probe_direction=alternate_probe_direction,
+        get_lift_speed=lambda: 10.0,
+        inverse_order=lambda: inverse_calls.append(True),
+    )
+    tilt.z_positions = [(0.0, 0.0), (1.0, 0.0)]
+    tilt.z_helper = SimpleNamespace(adjust_steppers=lambda *args: None)
+    tilt.z_status = SimpleNamespace(check_retry_result=lambda value: value)
+    tilt.retry_helper = SimpleNamespace(check_retry=lambda values: values)
+    tilt.use_adjustments = False
+    monkeypatch.setattr(
+        z_tilt.mathutil,
+        "coordinate_descent",
+        lambda keys, params, errorfunc: params,
+    )
+
+    result = tilt.probe_finalize(
+        (0.0, 0.0, 0.0), [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]]
+    )
+
+    assert inverse_calls == ([] if alternate_probe_direction else [True])
+    assert result == [1.0, 1.0]
 
 
 def test_homing_events_preserve_probe_context(context):

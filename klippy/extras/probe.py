@@ -589,6 +589,12 @@ class PrinterProbe:
             self.cmd_Z_OFFSET_APPLY_PROBE,
             desc=self.cmd_Z_OFFSET_APPLY_PROBE_help,
         )
+        if key is None:
+            self.gcode.register_command(
+                "NOTE_Z_NOT_HOMED",
+                self.cmd_NOTE_Z_NOT_HOMED,
+                desc=self.cmd_NOTE_Z_NOT_HOMED_help,
+            )
 
     def _handle_homing_move_begin(self, hmove):
         if self.mcu_probe in hmove.get_mcu_endstops():
@@ -713,6 +719,12 @@ class PrinterProbe:
         # even number of samples
         return self._calc_mean(z_sorted[middle - 1 : middle + 1])
 
+    def _calc_avgdevsq(self, z_positions):
+        count = float(len(z_positions))
+        avg = sum(z_positions) / count
+        dsq = [(z-avg)*(z-avg) for z in z_positions]
+        return avg, dsq, sum(dsq) / count
+
     @property
     def _drop_first_result(self):
         if hasattr(self, "drop_first_result"):
@@ -793,33 +805,40 @@ class PrinterProbe:
         with multi_probe_session(
             self, ProbingContext(always_restore_toolhead=True, gcmd=gcmd)
         ):
-            # save X and Y position
-            toolhead = self.printer.lookup_object("toolhead")
-            request_pos = toolhead.get_position()[:2]
-            retries = 0
             positions = []
             self._discard_first_result(speed, local_retry_session, gcmd)
-            while len(positions) < sample_count:
+            max_sample_count = sample_count
+            if samples_tolerance > 0:
+                max_sample_count += samples_retries
+            tolerance_squared = samples_tolerance * samples_tolerance
+            while len(positions) < max_sample_count:
                 # Probe position with retries
                 pos = self._run_probe_with_retries(
                     speed, local_retry_session, gcmd
                 )
                 positions.append(pos)
-                # Check samples tolerance
-                z_positions = [p[2] for p in positions]
-                if max(z_positions) - min(z_positions) > samples_tolerance:
-                    if retries >= samples_retries:
-                        raise gcmd.error(
-                            "Probe samples exceed samples_tolerance"
-                        )
-                    gcmd.respond_info(
-                        "Probe samples exceed tolerance. Retrying..."
+                if len(positions) >= sample_count:
+                    avg, dsq, devsq = self._calc_avgdevsq(
+                        [sample[2] for sample in positions]
                     )
-                    retries += 1
-                    positions = []
-                # Retract
-                if len(positions) < sample_count:
-                    self._retract(gcmd)
+                    gcmd.respond_info(
+                        "%d samples, avg: %.4f, devsq: %.8f, tolerance: %.8f"
+                        % (len(positions), avg, devsq, tolerance_squared)
+                    )
+                    if devsq <= tolerance_squared:
+                        break
+                self._retract(gcmd)
+
+            if len(positions) >= sample_count:
+                while len(positions) > sample_count:
+                    avg, dsq, devsq = self._calc_avgdevsq(
+                        [sample[2] for sample in positions]
+                    )
+                    if devsq <= tolerance_squared:
+                        break
+                    del positions[dsq.index(max(dsq))]
+                if devsq > tolerance_squared:
+                    raise gcmd.error("Probe samples exceed samples_tolerance")
         # Calculate and return result
         if samples_result == "median":
             return self._calc_median(positions)
@@ -980,6 +999,12 @@ class PrinterProbe:
 
     cmd_Z_OFFSET_APPLY_PROBE_help = "Adjust the probe's z_offset"
 
+    def cmd_NOTE_Z_NOT_HOMED(self, gcmd: GCodeCommand):
+        toolhead = self.printer.lookup_object("toolhead")
+        if hasattr(toolhead.get_kinematics(), "note_z_not_homed"):
+            toolhead.get_kinematics().note_z_not_homed()
+
+    cmd_NOTE_Z_NOT_HOMED_help = "Mark Z axis as not homed"
 
 # Endstop wrapper that enables probe specific features
 class ProbeEndstopWrapper:
@@ -1112,6 +1137,8 @@ class ProbePointsHelper:
         self.min_horizontal_move_z = config.getfloat(
             "min_horizontal_move_z", 1.0
         )
+        self.fast_drop_z = config.getfloat("fast_drop_z", def_move_z)
+        self.inversed_order = False
         self.speed = config.getfloat("speed", 50.0, above=0.0)
         self.use_offsets = config.getboolean(
             "use_probe_xy_offsets", use_offsets
@@ -1144,6 +1171,9 @@ class ProbePointsHelper:
                 "Need at least %d probe points for %s" % (n, self.name)
             )
 
+    def inverse_order(self, i=None):
+        self.inversed_order = (not self.inversed_order) if i is None else i
+
     def update_probe_points(self, points, min_points):
         self.probe_points = points
         self.minimum_points(min_points)
@@ -1157,7 +1187,7 @@ class ProbePointsHelper:
         return self.lift_speed
 
     def _store_probe_result(self, position):
-        if self._probe_pass_direction_reversed:
+        if self._probe_pass_direction_reversed != self.inversed_order:
             self.results.insert(0, position)
         else:
             self.results.append(position)
@@ -1177,7 +1207,7 @@ class ProbePointsHelper:
 
     def _next_pos(self):
         result_count = len(self.results)
-        if self._probe_pass_direction_reversed:
+        if self._probe_pass_direction_reversed != self.inversed_order:
             point_index = len(self.probe_points) - result_count - 1
         else:
             point_index = result_count
@@ -1227,6 +1257,8 @@ class ProbePointsHelper:
             return True
         # Move to next XY probe point
         toolhead.manual_move(self._next_pos(), self.speed)
+        if self.fast_drop_z != self.horizontal_move_z:
+            toolhead.manual_move([None, None, self.fast_drop_z], self.speed)
         return False
 
     def start_probe(self, gcmd: GCodeCommand):

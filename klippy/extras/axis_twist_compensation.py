@@ -529,6 +529,11 @@ class ProbeCompensation:
                 )
             params = {}
             for key, parser in bed_mesh.PROFILE_OPTIONS.items():
+                if key == "order":
+                    order = config.get(key, "")
+                    if order:
+                        params[key] = order
+                    continue
                 getter = {
                     int: config.getint,
                     float: config.getfloat,

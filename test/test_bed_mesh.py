@@ -1,6 +1,7 @@
 """Compatibility checks for shared bed-mesh parameter validation."""
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,3 +103,56 @@ def test_two_point_direct_mesh_and_validation():
         with pytest.raises(ValueError) as caught:
             bed_mesh.verify_mesh_params(mesh_params(**overrides), ValueError)
         assert str(caught.value) == message
+
+
+def calibration_points(order):
+    calibration = bed_mesh.BedMeshCalibrate.__new__(bed_mesh.BedMeshCalibrate)
+    calibration.mesh_config = {
+        "x_count": 3,
+        "y_count": 3,
+        "order": order,
+    }
+    calibration.mesh_min = (0.0, 0.0)
+    calibration.mesh_max = (2.0, 2.0)
+    calibration.radius = None
+    calibration.origin = None
+    calibration.zero_ref_pos = None
+    calibration.faulty_regions = []
+    calibration.substituted_indices = {}
+    calibration._generate_points(ValueError)
+    return calibration.points
+
+
+def test_probe_point_order_options():
+    default_points = calibration_points("")
+    assert calibration_points("reverse") == list(reversed(default_points))
+    assert calibration_points("spiral") == [
+        (1.0, 1.0),
+        (1.0, 0.0),
+        (2.0, 0.0),
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (1.0, 2.0),
+        (0.0, 2.0),
+        (0.0, 1.0),
+        (0.0, 0.0),
+    ]
+
+
+def test_set_profile_loads_a_serialized_mesh():
+    manager = bed_mesh.ProfileManager.__new__(bed_mesh.ProfileManager)
+    meshes = []
+    manager.bedmesh = SimpleNamespace(set_mesh=meshes.append)
+    manager.gcode = SimpleNamespace(error=ValueError, respond_info=lambda msg: None)
+    params = mesh_params(order="")
+    profile = repr(
+        {
+            "points": [[0.0, 0.1, 0.2], [0.3, 0.4, 0.5], [0.6, 0.7, 0.8]],
+            "mesh_params": params,
+        }
+    )
+
+    manager.set_profile(profile, quiet=1)
+
+    assert len(meshes) == 1
+    assert meshes[0].get_profile_name() == "default"

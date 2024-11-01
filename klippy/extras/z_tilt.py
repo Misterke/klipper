@@ -172,6 +172,7 @@ class ZTilt:
         self.z_positions = config.getlists(
             "z_positions", seps=(",", "\n"), parser=float, count=2
         )
+        self.last_positions = []
         self.retry_helper = RetryHelper(config)
         self.probe_helper = probe.ProbePointsHelper(config, self.probe_finalize)
         self.probe_helper.minimum_points(2)
@@ -191,6 +192,7 @@ class ZTilt:
 
     def cmd_Z_TILT_ADJUST(self, gcmd):
         self.z_status.reset()
+        self.probe_helper.inverse_order(False)
         self.retry_helper.start(gcmd)
         self.probe_helper.start_probe(gcmd)
 
@@ -234,16 +236,21 @@ class ZTilt:
             x * x_adjust + y * y_adjust + z_adjust for x, y in self.z_positions
         ]
         self.z_helper.adjust_steppers(adjustments, speed)
+        if not self.probe_helper.alternate_probe_direction:
+            self.probe_helper.inverse_order()
+        self.last_positions = [p[2] for p in positions]
         return self.z_status.check_retry_result(
             self.retry_helper.check_retry(
                 adjustments
                 if self.use_adjustments
-                else [p[2] for p in positions]
+                else self.last_positions
             )
         )
 
     def get_status(self, eventtime):
-        return self.z_status.get_status(eventtime)
+        result = self.z_status.get_status(eventtime)
+        result["last_positions"] = self.last_positions
+        return result
 
 
 def load_config(config):
